@@ -14,8 +14,8 @@
 // =============================================================
 const float SENSOR_OFFSET_CM = 35.56; // Fixed 14" height above water surface
 
-// Goldilocks Target Ranges
-const float SAL_MIN   = 15.0, SAL_MAX   = 30.0; // ppt
+// Goldilocks Target Ranges (Salinity is customizable via Settings & config.txt)
+float salMin = 15.0, salMax = 30.0; // ppt (default fallback: 15.0 - 30.0)
 const float TEMP_MIN  = 10.0, TEMP_MAX  = 25.0; // °C
 const float DEPTH_MIN = 10.0, DEPTH_MAX = 80.0; // cm
 
@@ -92,7 +92,7 @@ void updateAtlasSalinity();
 void initRestartCounter();
 void writeRestartCount(uint32_t count);
 void loadConfigFromSD();
-void saveConfigToSD(unsigned long intervalSec);
+void saveConfigToSD();
 void resetAllLoggedData();
 String formatIntervalLabel(unsigned long sec);
 void readSensors();
@@ -148,7 +148,7 @@ void setup() {
     sdOK = true;
     Serial.println("SD Card Initialized Successfully on Pin 2!");
 
-    // Load saved recording interval (falls back to 2s if missing)
+    // Load saved recording interval & salinity thresholds (falls back to defaults)
     loadConfigFromSD();
 
     // Create CSV file and header if file doesn't exist
@@ -171,7 +171,7 @@ void setup() {
       }
     }
   } else {
-    Serial.println("SD Card Initialization Failed! Using fallback 2s interval.");
+    Serial.println("SD Card Initialization Failed! Using default settings.");
   }
 
   // Track boot / power-loss restarts (EEPROM + SD backup)
@@ -265,30 +265,44 @@ void writeRestartCount(uint32_t count) {
 
 void loadConfigFromSD() {
   logIntervalSec = 2; // Fallback default: 2 seconds
+  salMin = 15.0;      // Fallback default: 15.0 ppt
+  salMax = 30.0;      // Fallback default: 30.0 ppt
   if (!sdOK) return;
 
   if (SD.exists(CONFIG_FILENAME)) {
     File f = SD.open(CONFIG_FILENAME, FILE_READ);
     if (f) {
       long val = f.parseInt();
-      f.close();
       if (val >= 2 && val <= 86400) {
         logIntervalSec = (unsigned long)val;
       }
+
+      if (f.available()) {
+        float parsedMin = f.parseFloat();
+        float parsedMax = f.parseFloat();
+        if (parsedMin >= 0.0 && parsedMax > parsedMin && parsedMax <= 50.0) {
+          salMin = parsedMin;
+          salMax = parsedMax;
+        }
+      }
+      f.close();
     }
   } else {
-    saveConfigToSD(logIntervalSec);
+    saveConfigToSD();
   }
 
-  Serial.print("Loaded SD Recording Interval: ");
+  Serial.print("Loaded Config -> Interval: ");
   Serial.print(logIntervalSec);
-  Serial.println("s");
+  Serial.print("s | Sal Range: ");
+  Serial.print(salMin, 1);
+  Serial.print(" - ");
+  Serial.print(salMax, 1);
+  Serial.println(" ppt");
 }
 
-void saveConfigToSD(unsigned long intervalSec) {
-  if (intervalSec < 2) intervalSec = 2;
-  if (intervalSec > 86400) intervalSec = 86400;
-  logIntervalSec = intervalSec;
+void saveConfigToSD() {
+  if (logIntervalSec < 2) logIntervalSec = 2;
+  if (logIntervalSec > 86400) logIntervalSec = 86400;
   lastFieldLog = millis(); // Reset timer cleanly to new interval
 
   if (sdOK) {
@@ -296,13 +310,19 @@ void saveConfigToSD(unsigned long intervalSec) {
     File f = SD.open(CONFIG_FILENAME, FILE_WRITE);
     if (f) {
       f.println(logIntervalSec);
+      f.println(salMin, 2);
+      f.println(salMax, 2);
       f.close();
     }
   }
 
-  Serial.print("Saved SD Recording Interval: ");
+  Serial.print("Saved Config -> Interval: ");
   Serial.print(logIntervalSec);
-  Serial.println("s");
+  Serial.print("s | Sal Range: ");
+  Serial.print(salMin, 1);
+  Serial.print(" - ");
+  Serial.print(salMax, 1);
+  Serial.println(" ppt");
 }
 
 void resetAllLoggedData() {
@@ -422,7 +442,6 @@ float readSubmersibleDepthCm() {
 }
 
 void evaluateHabitat() {
-
   Serial.print("Temp = ");
   Serial.print(tempC);
   Serial.print(" C; Depth = ");
@@ -430,7 +449,7 @@ void evaluateHabitat() {
   Serial.print(" cm; Salinity = ");
   Serial.print(estimatedSalinity);
   Serial.println(" ppt");
-  salinityOK = (estimatedSalinity >= SAL_MIN && estimatedSalinity <= SAL_MAX);
+  salinityOK = (estimatedSalinity >= salMin && estimatedSalinity <= salMax);
   tempOK     = (tempC >= TEMP_MIN && tempC <= TEMP_MAX);
   depthOK    = (calculatedDepthCm >= DEPTH_MIN && calculatedDepthCm <= DEPTH_MAX);
 
@@ -563,13 +582,38 @@ void handleWebDashboard() {
     unsigned long newSec = strtoul(secStr.c_str(), NULL, 10);
 
     if (newSec >= 2 && newSec <= 86400) {
-      saveConfigToSD(newSec);
+      logIntervalSec = newSec;
+      saveConfigToSD();
       client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
     } else {
       client.println("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid interval");
     }
   }
-  // 5. CSV Download Endpoint (/csv)
+  // 5. API: Set Salinity Min/Max (/api/set_sal?min=15.0&max=30.0)
+  else if (request.indexOf("/api/set_sal?") != -1) {
+    int minIdx = request.indexOf("min=");
+    int maxIdx = request.indexOf("max=");
+    if (minIdx != -1 && maxIdx != -1) {
+      int ampIdx = request.indexOf("&", minIdx);
+      int endIdx = request.indexOf(" ", maxIdx);
+      float newMin = request.substring(minIdx + 4, ampIdx).toFloat();
+      float newMax = request.substring(maxIdx + 4, endIdx).toFloat();
+
+      if (newMin >= 0.0 && newMax > newMin && newMax <= 50.0) {
+        salMin = newMin;
+        salMax = newMax;
+        saveConfigToSD();
+        evaluateHabitat();
+        updateStatusLED();
+        client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
+      } else {
+        client.println("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid salinity bounds");
+      }
+    } else {
+      client.println("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nMissing parameters");
+    }
+  }
+  // 6. CSV Download Endpoint (/csv)
   else if (request.indexOf("/csv") != -1) {
     client.println("HTTP/1.1 200 OK");
     client.println("Content-Type: text/csv");
@@ -588,7 +632,7 @@ void handleWebDashboard() {
       }
     }
   }
-  // 6. Lightweight JSON Data Endpoint (/data)
+  // 7. Lightweight JSON Data Endpoint (/data)
   else if (request.indexOf("/data") != -1) {
     client.println("HTTP/1.1 200 OK");
     client.println("Content-Type: application/json");
@@ -596,6 +640,8 @@ void handleWebDashboard() {
 
     client.print("{\"salVal\":"); client.print(estimatedSalinity, 1);
     client.print(",\"salOK\":"); client.print(salinityOK ? "true" : "false");
+    client.print(",\"salMin\":"); client.print(salMin, 1);
+    client.print(",\"salMax\":"); client.print(salMax, 1);
     client.print(",\"tempVal\":"); client.print(tempC, 1);
     client.print(",\"depthVal\":"); client.print(calculatedDepthCm, 1);
     client.print(",\"status\":\""); client.print(statusLine2); client.print("\"");
@@ -613,11 +659,11 @@ void handleWebDashboard() {
     }
     client.print("]}");
   }
-  // 7. Settings Page (/settings)
+  // 8. Settings Page (/settings)
   else if (request.indexOf("GET /settings") != -1) {
     sendSettingsPage(client);
   }
-  // 8. Main Dashboard Page (/)
+  // 9. Main Dashboard Page (/)
   else {
     sendMainPage(client);
   }
@@ -669,7 +715,9 @@ void sendMainPage(WiFiClient& client) {
   client.println("<div class='main-metric'>");
   client.println("  <div class='target-sub'>ESTUARINE SALINITY</div>");
   client.println("  <div id='salVal' class='sal-val'>-- ppt</div>");
-  client.println("  <div class='target-sub'>Target Range: 15.0 – 30.0 ppt</div>");
+  client.print("  <div class='target-sub'>Target Range: <span id='salRangeLabel'>");
+  client.print(salMin, 1); client.print(" – "); client.print(salMax, 1);
+  client.println("</span> ppt</div>");
   client.println("</div>");
 
   // Single Full-Width Timeseries Chart
@@ -714,14 +762,13 @@ void sendMainPage(WiFiClient& client) {
   client.println("}");
   client.println("syncTime();");
 
-  client.println("function drawSalChart(data) {");
+  client.println("function drawSalChart(data, targetMin, targetMax) {");
   client.println("  const c = document.getElementById('salChart'); if(!c) return;");
   client.println("  const ctx = c.getContext('2d');");
   client.println("  c.width = c.clientWidth; c.height = c.clientHeight;");
   client.println("  ctx.clearRect(0,0,c.width,c.height);");
 
   client.println("  const minScale = 0, maxScale = 40;");
-  client.println("  const targetMin = 15.0, targetMax = 30.0;");
   client.println("  let plotHeight = c.height - 20;");
 
   client.println("  let yMin = plotHeight - ((targetMin - minScale)/(maxScale - minScale) * (plotHeight - 10) + 5);");
@@ -774,12 +821,13 @@ void sendMainPage(WiFiClient& client) {
   client.println("    sEl.innerText = d.salVal.toFixed(1) + ' ppt';");
   client.println("    sEl.style.color = d.salOK ? '#0077b6' : '#dc3545';");
 
+  client.println("    document.getElementById('salRangeLabel').innerText = d.salMin.toFixed(1) + ' \\u2013 ' + d.salMax.toFixed(1);");
   client.println("    document.getElementById('tempVal').innerText = d.tempVal.toFixed(1);");
   client.println("    document.getElementById('depthVal').innerText = d.depthVal.toFixed(1);");
   client.println("    document.getElementById('logCount').innerText = d.samples;");
   client.println("    document.getElementById('freqLabel').innerText = d.freqLabel;");
 
-  client.println("    drawSalChart(d.sal);");
+  client.println("    drawSalChart(d.sal, d.salMin, d.salMax);");
   client.println("  }).catch(e => console.log(e));");
   client.println("}");
 
@@ -804,8 +852,12 @@ void sendSettingsPage(WiFiClient& client) {
   client.println(".section h3 { margin: 0 0 6px 0; font-size: 15px; }");
   client.println(".desc { font-size: 12px; color: #6c757d; margin-bottom: 12px; line-height: 1.4; }");
   client.println(".stat-big { font-size: 28px; font-weight: 800; color: #0077b6; margin: 6px 0 12px 0; }");
-  client.println("select, button { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; font-size: 14px; font-weight: 600; }");
-  client.println("select { border: 1px solid #ced4da; background: white; margin-bottom: 10px; }");
+  client.println(".range-row { display: flex; gap: 10px; margin-bottom: 10px; }");
+  client.println(".range-col { flex: 1; }");
+  client.println(".range-col label { display: block; font-size: 11px; font-weight: 600; color: #495057; margin-bottom: 4px; }");
+  client.println("select, input[type='number'], button { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; font-size: 14px; font-weight: 600; }");
+  client.println("select, input[type='number'] { border: 1px solid #ced4da; background: white; }");
+  client.println("select { margin-bottom: 10px; }");
   client.println(".btn-primary { background: #0077b6; color: white; border: none; cursor: pointer; }");
   client.println(".btn-warn { background: #ffc107; color: #212529; border: none; cursor: pointer; }");
   client.println(".btn-danger { background: #dc3545; color: white; border: none; cursor: pointer; }");
@@ -822,9 +874,31 @@ void sendSettingsPage(WiFiClient& client) {
   client.println("  <a href='/' class='back-link'>&larr; Dashboard</a>");
   client.println("</div>");
 
-  // 1. Recording Frequency Control
+  // 1. Salinity Goldilocks Thresholds
   client.println("<div class='section'>");
-  client.println("  <h3>1. SD Recording Frequency</h3>");
+  client.println("  <h3>1. Salinity Goldilocks Range (ppt)</h3>");
+  client.println("  <div class='desc'>Sets the target MIN and MAX salinity bounds used for status alerts, LED color, and chart shading.</div>");
+  client.println("  <div class='range-row'>");
+  client.println("    <div class='range-col'>");
+  client.println("      <label for='salMinInput'>MIN (ppt)</label>");
+  client.print("      <input type='number' id='salMinInput' step='0.5' min='0' max='49.5' value='");
+  client.print(salMin, 1);
+  client.println("'>");
+  client.println("    </div>");
+  client.println("    <div class='range-col'>");
+  client.println("      <label for='salMaxInput'>MAX (ppt)</label>");
+  client.print("      <input type='number' id='salMaxInput' step='0.5' min='0.5' max='50' value='");
+  client.print(salMax, 1);
+  client.println("'>");
+  client.println("    </div>");
+  client.println("  </div>");
+  client.println("  <button class='btn-primary' onclick='saveSalRange()'>Save Salinity Range</button>");
+  client.println("  <div id='salMsg' class='toast'></div>");
+  client.println("</div>");
+
+  // 2. Recording Frequency Control
+  client.println("<div class='section'>");
+  client.println("  <h3>2. SD Recording Frequency</h3>");
   client.println("  <div class='desc'>Controls how often samples are written to <b>data.csv</b> on the SD card (saved across restarts).</div>");
   client.println("  <select id='freqSelect'>");
   client.print("    <option value='2'");   if (logIntervalSec == 2)   client.print(" selected"); client.println(">Every 2 seconds (Testing)</option>");
@@ -837,9 +911,9 @@ void sendSettingsPage(WiFiClient& client) {
   client.println("  <div id='freqMsg' class='toast'></div>");
   client.println("</div>");
 
-  // 2. Restart / Power-Loss Counter
+  // 3. Restart / Power-Loss Counter
   client.println("<div class='section'>");
-  client.println("  <h3>2. System Restart Counter</h3>");
+  client.println("  <h3>3. System Restart Counter</h3>");
   client.println("  <div class='desc'>Tracks unexpected reboots or battery brownouts during deployment (ideal = 0).</div>");
   client.print("  <div class='stat-big'><span id='restartVal'>"); client.print(restartCount); client.println("</span> restarts</div>");
   client.println("  <button class='btn-warn' onclick=\"showConfirm('confirmRestart')\">Reset Restart Count</button>");
@@ -853,9 +927,9 @@ void sendSettingsPage(WiFiClient& client) {
   client.println("  <div id='restartMsg' class='toast'></div>");
   client.println("</div>");
 
-  // 3. Delete All Logged Data
+  // 4. Delete All Logged Data
   client.println("<div class='section'>");
-  client.println("  <h3>3. Clear Recorded Data</h3>");
+  client.println("  <h3>4. Clear Recorded Data</h3>");
   client.print("  <div class='desc'>Deletes all <b id='sampleCountText'>"); client.print(sdSampleCount); client.println("</b> logged rows in <b>data.csv</b> to start fresh after testing.</div>");
   client.println("  <button class='btn-danger' onclick=\"showConfirm('confirmData')\">Delete All Existing Data</button>");
   client.println("  <div id='confirmData' class='confirm-box'>");
@@ -874,6 +948,23 @@ void sendSettingsPage(WiFiClient& client) {
   client.println("<script>");
   client.println("function showConfirm(id) { document.getElementById(id).style.display = 'block'; }");
   client.println("function hideConfirm(id) { document.getElementById(id).style.display = 'none'; }");
+
+  client.println("function saveSalRange() {");
+  client.println("  const minVal = parseFloat(document.getElementById('salMinInput').value);");
+  client.println("  const maxVal = parseFloat(document.getElementById('salMaxInput').value);");
+  client.println("  const msgEl = document.getElementById('salMsg');");
+  client.println("  if (isNaN(minVal) || isNaN(maxVal) || minVal < 0 || maxVal > 50 || minVal >= maxVal) {");
+  client.println("    msgEl.style.color = '#dc3545';");
+  client.println("    msgEl.innerText = '\\u26A0 Enter valid range (0 <= MIN < MAX <= 50).';");
+  client.println("    return;");
+  client.println("  }");
+  client.println("  fetch('/api/set_sal?min=' + minVal.toFixed(2) + '&max=' + maxVal.toFixed(2)).then(r => {");
+  client.println("    if(r.ok) {");
+  client.println("      msgEl.style.color = '#28a745';");
+  client.println("      msgEl.innerText = '\\u2713 Salinity range (' + minVal.toFixed(1) + ' - ' + maxVal.toFixed(1) + ' ppt) saved!';");
+  client.println("    }");
+  client.println("  });");
+  client.println("}");
 
   client.println("function saveFreq() {");
   client.println("  const sec = document.getElementById('freqSelect').value;");
@@ -903,3 +994,4 @@ void sendSettingsPage(WiFiClient& client) {
   client.println("}");
   client.println("</script></body></html>");
 }
+
