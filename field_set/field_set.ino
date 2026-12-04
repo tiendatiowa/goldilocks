@@ -7,6 +7,7 @@
 #include <Adafruit_NeoPixel.h>
 #include <SPI.h>
 #include <SD.h>
+#include <EEPROM.h>
 
 // =============================================================
 // 1. CONFIGURATION & CONSTANTS
@@ -18,24 +19,33 @@ const float SAL_MIN   = 15.0, SAL_MAX   = 30.0; // ppt
 const float TEMP_MIN  = 10.0, TEMP_MAX  = 25.0; // °C
 const float DEPTH_MIN = 10.0, DEPTH_MAX = 80.0; // cm
 
-// Data Logging Configurations
-const int MAX_HISTORY = 150;     // Rolling graph history (5 mins @ 1 sample / 2 sec)
-const int SD_CS_PIN   = 2;       // Verified Chip Select pin on Expansion Shield v7.1
-const char* LOG_FILENAME = "data.csv";
+// Data Logging & Persistence Configurations
+const int MAX_HISTORY = 150;          // Rolling graph history (5 mins @ 1 sample / 2 sec)
+const int SD_CS_PIN   = 2;            // Verified Chip Select pin on Expansion Shield v7.1
+const char* LOG_FILENAME     = "data.csv";
+const char* CONFIG_FILENAME  = "config.txt";
+const char* RESTART_FILENAME = "restarts.txt";
+
+// EEPROM Layout for Restart Counter (survives brownouts even if SD is removed)
+const uint32_t EEPROM_MAGIC = 0x474C4431; // "GLD1"
+const int EEPROM_MAGIC_ADDR = 0;
+const int EEPROM_COUNT_ADDR = 4;
 
 const float ZERO_VOLTAGE = 0.52; // Measured dry voltage in air
 
-// Pin Definitions
+// Pin & I2C Definitions
 #define RGB_PIN 3
 #define ONE_WIRE_BUS 5
 #define TRIG_PIN 6
 #define ECHO_PIN 7
 #define PRESSURE_PIN A1
+#define ATLAS_EC_ADDR 0x64       // Atlas EZO-EC I2C address (solid blue LED)
 
-
-// MicroSD Status Variables
+// MicroSD & System State Variables
 bool sdOK = false;
 int sdSampleCount = 0;
+uint32_t restartCount = 0;
+unsigned long logIntervalSec = 2; // Default fallback: 2 seconds (overridden by config.txt)
 
 // Hardware Instances
 Adafruit_NeoPixel rgbLed(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
@@ -48,8 +58,12 @@ WiFiServer server(80);
 float tempC = 0.0;
 float calculatedDepthCm = 0.0;
 float estimatedSalinity = 0.0;
-float rs485EC_uS = 0.0;
+float atlasEC_uS = 0.0;
 float lastValidDepthCm = 20.0; // Default fallback depth
+
+// Non-blocking Atlas EZO-EC State
+bool ecConversionPending = false;
+unsigned long ecRequestStartMs = 0;
 
 // Goldilocks Status
 bool salinityOK = false;
@@ -61,38 +75,43 @@ String statusLine2 = "";
 
 // Rolling Time Series Memory (for live Canvas chart)
 float salHistory[MAX_HISTORY];
-float tempHistory[MAX_HISTORY];
-float depthHistory[MAX_HISTORY];
 int historyCount = 0;
 bool timestampSet = false;
 
 // Timing Controls
-unsigned long lastSensorRead = 0;
-unsigned long lastDataLog = 0;      // 2-second chart logger
-unsigned long lastFieldLog = 0;     // 30-second logger
+unsigned long lastSensorRead = 0; // 2-second sensor poll + live chart update
+unsigned long lastFieldLog = 0;   // Configurable SD logger (default 2s, field 600s)
 unsigned long lastPageSwitch = 0;
 int lcdPage = 0;
 
 // Function Declarations
+void sendAtlasCommand(const char* cmd);
+void setupAtlasEC();
+void triggerAtlasReading();
+void updateAtlasSalinity();
+void initRestartCounter();
+void writeRestartCount(uint32_t count);
+void loadConfigFromSD();
+void saveConfigToSD(unsigned long intervalSec);
+void resetAllLoggedData();
+String formatIntervalLabel(unsigned long sec);
 void readSensors();
-void readRS485Salinity();
 float readSubmersibleDepthCm();
-uint16_t calculateCRC16(const uint8_t *buf, int len);
 void evaluateHabitat();
 void updateStatusLED();
 void updateLCDScreen();
 void recordDataHistory();
 void recordFieldSample();
 void handleWebDashboard();
+void sendMainPage(WiFiClient& client);
+void sendSettingsPage(WiFiClient& client);
 
 // =============================================================
 // 2. SETUP
 // =============================================================
 void setup() {
   Serial.begin(115200);
-
-  // Initialize Hardware Serial1 for RS485 Sensor (4800 Baud, 8N1)
-  Serial1.begin(4800);
+  Wire.begin();
 
   // Initialize Uno R4 Native Real-Time Clock
   RTC.begin();
@@ -108,6 +127,10 @@ void setup() {
   tempSensor.begin();
   tempSensor.setWaitForConversion(false); // Async mode to prevent Wi-Fi latency
   tempSensor.requestTemperatures();       // Initial conversion trigger
+
+  // Configure Atlas EZO-EC output format (preserves saved K=10 & calibration)
+  setupAtlasEC();
+  triggerAtlasReading();
 
   lcd.init();
   lcd.clear();
@@ -125,7 +148,10 @@ void setup() {
     sdOK = true;
     Serial.println("SD Card Initialized Successfully on Pin 2!");
 
-    // Create file and CSV header if file doesn't exist
+    // Load saved recording interval (falls back to 2s if missing)
+    loadConfigFromSD();
+
+    // Create CSV file and header if file doesn't exist
     if (!SD.exists(LOG_FILENAME)) {
       File logFile = SD.open(LOG_FILENAME, FILE_WRITE);
       if (logFile) {
@@ -145,8 +171,11 @@ void setup() {
       }
     }
   } else {
-    Serial.println("SD Card Initialization Failed! Check CS Pin & Wiring.");
+    Serial.println("SD Card Initialization Failed! Using fallback 2s interval.");
   }
+
+  // Track boot / power-loss restarts (EEPROM + SD backup)
+  initRestartCounter();
 
   WiFi.beginAP("Goldilocks-Pod");
   server.begin();
@@ -163,136 +192,244 @@ void setup() {
 void loop() {
   unsigned long currentMillis = millis();
 
-  // 1. Read & Evaluate Sensors (Every 1 Second)
-  if (currentMillis - lastSensorRead >= 1000) {
+  // 0. Poll for completed Atlas EZO-EC I2C conversion (non-blocking)
+  updateAtlasSalinity();
+
+  // 1. Read, Evaluate Sensors & Update Live Chart (Every 2 Seconds)
+  if (currentMillis - lastSensorRead >= 2000) {
     lastSensorRead = currentMillis;
     readSensors();
     evaluateHabitat();
     updateStatusLED();
-  }
-
-  // 2. Store Rolling Chart Data (Every 2 Seconds)
-  if (currentMillis - lastDataLog >= 2000) {
-    lastDataLog = currentMillis;
     recordDataHistory();
   }
 
-  // 3. Store Long-Term Sample to MicroSD (Every 30 Seconds)
-  if (currentMillis - lastFieldLog >= 30000) {
+  // 2. Store Long-Term Sample to MicroSD (Configurable Interval: default 2s, field 600s)
+  if (currentMillis - lastFieldLog >= (logIntervalSec * 1000UL)) {
     lastFieldLog = currentMillis;
     recordFieldSample();
   }
 
-  // 4. Rotate LCD Display Pages (Every 2 Seconds)
+  // 3. Rotate LCD Display Pages (Every 2 Seconds)
   if (currentMillis - lastPageSwitch >= 2000) {
     lastPageSwitch = currentMillis;
     updateLCDScreen();
   }
 
-  // 5. Serve Wi-Fi Requests
+  // 4. Serve Wi-Fi Requests
   handleWebDashboard();
 }
 
 // =============================================================
-// 4. CODE MODULES
+// 4. PERSISTENCE & SETTINGS HELPERS
 // =============================================================
+
+void initRestartCounter() {
+  uint32_t magic = 0;
+  EEPROM.get(EEPROM_MAGIC_ADDR, magic);
+
+  if (magic == EEPROM_MAGIC) {
+    EEPROM.get(EEPROM_COUNT_ADDR, restartCount);
+    restartCount++; // Increment on every boot after initial setup
+  } else {
+    EEPROM.put(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
+    restartCount = 0;
+    if (sdOK && SD.exists(RESTART_FILENAME)) {
+      File f = SD.open(RESTART_FILENAME, FILE_READ);
+      if (f) {
+        restartCount = (uint32_t)f.parseInt() + 1;
+        f.close();
+      }
+    }
+  }
+
+  writeRestartCount(restartCount);
+  Serial.print("Boot Restart Count: ");
+  Serial.println(restartCount);
+}
+
+void writeRestartCount(uint32_t count) {
+  restartCount = count;
+  EEPROM.put(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
+  EEPROM.put(EEPROM_COUNT_ADDR, restartCount);
+
+  if (sdOK) {
+    if (SD.exists(RESTART_FILENAME)) SD.remove(RESTART_FILENAME);
+    File f = SD.open(RESTART_FILENAME, FILE_WRITE);
+    if (f) {
+      f.println(restartCount);
+      f.close();
+    }
+  }
+}
+
+void loadConfigFromSD() {
+  logIntervalSec = 2; // Fallback default: 2 seconds
+  if (!sdOK) return;
+
+  if (SD.exists(CONFIG_FILENAME)) {
+    File f = SD.open(CONFIG_FILENAME, FILE_READ);
+    if (f) {
+      long val = f.parseInt();
+      f.close();
+      if (val >= 2 && val <= 86400) {
+        logIntervalSec = (unsigned long)val;
+      }
+    }
+  } else {
+    saveConfigToSD(logIntervalSec);
+  }
+
+  Serial.print("Loaded SD Recording Interval: ");
+  Serial.print(logIntervalSec);
+  Serial.println("s");
+}
+
+void saveConfigToSD(unsigned long intervalSec) {
+  if (intervalSec < 2) intervalSec = 2;
+  if (intervalSec > 86400) intervalSec = 86400;
+  logIntervalSec = intervalSec;
+  lastFieldLog = millis(); // Reset timer cleanly to new interval
+
+  if (sdOK) {
+    if (SD.exists(CONFIG_FILENAME)) SD.remove(CONFIG_FILENAME);
+    File f = SD.open(CONFIG_FILENAME, FILE_WRITE);
+    if (f) {
+      f.println(logIntervalSec);
+      f.close();
+    }
+  }
+
+  Serial.print("Saved SD Recording Interval: ");
+  Serial.print(logIntervalSec);
+  Serial.println("s");
+}
+
+void resetAllLoggedData() {
+  sdSampleCount = 0;
+  historyCount = 0;
+
+  if (sdOK) {
+    if (SD.exists(LOG_FILENAME)) {
+      SD.remove(LOG_FILENAME);
+    }
+    File logFile = SD.open(LOG_FILENAME, FILE_WRITE);
+    if (logFile) {
+      logFile.println("Sample_ID,Unix_Timestamp,Time_Synced,Temperature_C,Salinity_ppt,Depth_cm");
+      logFile.close();
+    }
+  }
+  Serial.println("All logged CSV data cleared and reset.");
+}
+
+String formatIntervalLabel(unsigned long sec) {
+  if (sec % 60 == 0 && sec >= 60) {
+    unsigned long mins = sec / 60;
+    return String(mins) + (mins == 1 ? " min" : " mins");
+  }
+  return String(sec) + "s";
+}
+
+// =============================================================
+// 5. SENSOR & HARDWARE MODULES
+// =============================================================
+
+void sendAtlasCommand(const char* cmd) {
+  Wire.beginTransmission((uint8_t)ATLAS_EC_ADDR);
+  Wire.write((const uint8_t*)cmd, strlen(cmd));
+  Wire.endTransmission();
+}
+
+void setupAtlasEC() {
+  // Set output strictly to "EC,Salinity" without erasing saved K=10 or calibration
+  sendAtlasCommand("O,EC,1");
+  delay(300);
+  sendAtlasCommand("O,TDS,0");
+  delay(300);
+  sendAtlasCommand("O,S,1");
+  delay(300);
+  sendAtlasCommand("O,SG,0");
+  delay(300);
+}
+
+void triggerAtlasReading() {
+  if (!ecConversionPending) {
+    sendAtlasCommand("R");
+    ecConversionPending = true;
+    ecRequestStartMs = millis();
+  }
+}
+
+void updateAtlasSalinity() {
+  if (!ecConversionPending || (millis() - ecRequestStartMs < 750UL)) {
+    return;
+  }
+
+  ecConversionPending = false;
+  Wire.requestFrom((uint8_t)ATLAS_EC_ADDR, (uint8_t)32);
+
+  if (!Wire.available()) return;
+
+  byte status = Wire.read(); // 1 = Success
+  if (status != 1) return;
+
+  char buf[32];
+  byte idx = 0;
+  while (Wire.available() && idx < sizeof(buf) - 1) {
+    char c = Wire.read();
+    if (c == 0) break;
+    buf[idx++] = c;
+  }
+  buf[idx] = '\0';
+
+  char* ecToken  = strtok(buf, ",");
+  char* salToken = strtok(NULL, ",");
+
+  if (ecToken && salToken) {
+    atlasEC_uS = atof(ecToken);
+    if (atlasEC_uS < 25.0) {
+      estimatedSalinity = 0.0;
+    } else {
+      float sal = atof(salToken);
+      estimatedSalinity = (sal >= 0.0) ? sal : 0.0;
+    }
+  }
+}
 
 void readSensors() {
   // 1. Read Temperature (°C) - Async
   tempC = tempSensor.getTempCByIndex(0);
   tempSensor.requestTemperatures();
 
-  // 2. Read Depth with Zero-Rejection & Acoustic Ring-Down Settling
+  // 2. Read Submersible Pressure Depth Sensor on A1
   calculatedDepthCm = readSubmersibleDepthCm();
 
-  // 3. Read RS485 Modbus EC / Salinity Sensor
-  readRS485Salinity();
+  // 3. Trigger next Atlas EZO-EC Salinity reading (collected in updateAtlasSalinity)
+  triggerAtlasReading();
 }
 
 float readSubmersibleDepthCm() {
-  int rawADC = analogRead(A1);
+  int rawADC = analogRead(PRESSURE_PIN);
   float voltage = rawADC * (5.0 / 1023.0); 
   float depthCm;
 
-  // If voltage is at or below dry baseline, depth is 0 cm
   if (voltage <= ZERO_VOLTAGE) {
     depthCm = 0.0;
   } else {
-    // Scale from your actual zero voltage to 20mA (2.40V)
     depthCm = ((voltage - ZERO_VOLTAGE) / (2.40 - ZERO_VOLTAGE)) * 500.0;
   }
-
-  Serial.print("Pressure sensor: voltage = ");
-  Serial.print(voltage);
-  Serial.print("; depthCm = ");
-  Serial.println(depthCm);
-  
   return depthCm;
 }
 
-// Modbus RTU Reader for DFRobot RS485 EC Sensor (K=10, Addr: 0x01, Baud: 4800)
-void readRS485Salinity() {
-  while (Serial1.available()) Serial1.read(); // Clear buffer
-
-  // Read 3 Registers starting at 0x0000 from Slave Address 0x01
-  uint8_t request[8] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00};
-  uint16_t crc = calculateCRC16(request, 6);
-  request[6] = crc & 0xFF;
-  request[7] = (crc >> 8) & 0xFF;
-
-  Serial1.write(request, 8);
-
-  unsigned long startWait = millis();
-  while (Serial1.available() < 11 && millis() - startWait < 200) {
-    delay(2);
-  }
-
-  if (Serial1.available() >= 11) {
-    uint8_t response[11];
-    Serial1.readBytes(response, 11);
-
-    if (response[0] == 0x01 && response[1] == 0x03 && response[2] == 0x06) {
-      uint16_t respCRC = (response[10] << 8) | response[9];
-      if (calculateCRC16(response, 9) == respCRC) {
-        
-        // Register 0x0000: EC value (uS/cm)
-        rs485EC_uS = (float)((response[3] << 8) | response[4]);
-        if (rs485EC_uS < 25.0) {
-          // Probe is in air or dry
-          estimatedSalinity = 0.0;
-        } else {
-          // Register 0x0002: Salinity (ppm) -> Convert to ppt (1 ppt = 1000 ppm)
-          uint16_t salinityPPM = (response[7] << 8) | response[8];
-          estimatedSalinity = (float)salinityPPM / 1000.0;
-        }
-
-        Serial.print("RS485 EC: "); Serial.print(rs485EC_uS, 0);
-        Serial.print(" uS/cm | Salinity: "); Serial.print(estimatedSalinity, 2); Serial.println(" ppt");
-        return;
-      }
-    }
-  }
-
-  Serial.println("RS485 read timeout or CRC mismatch.");
-}
-
-uint16_t calculateCRC16(const uint8_t *buf, int len) {
-  uint16_t crc = 0xFFFF;
-  for (int pos = 0; pos < len; pos++) {
-    crc ^= (uint16_t)buf[pos];
-    for (int i = 8; i != 0; i--) {
-      if ((crc & 0x0001) != 0) {
-        crc >>= 1;
-        crc ^= 0xA001;
-      } else {
-        crc >>= 1;
-      }
-    }
-  }
-  return crc;
-}
-
 void evaluateHabitat() {
+
+  Serial.print("Temp = ");
+  Serial.print(tempC);
+  Serial.print(" C; Depth = ");
+  Serial.print(calculatedDepthCm);
+  Serial.print(" cm; Salinity = ");
+  Serial.print(estimatedSalinity);
+  Serial.println(" ppt");
   salinityOK = (estimatedSalinity >= SAL_MIN && estimatedSalinity <= SAL_MAX);
   tempOK     = (tempC >= TEMP_MIN && tempC <= TEMP_MAX);
   depthOK    = (calculatedDepthCm >= DEPTH_MIN && calculatedDepthCm <= DEPTH_MAX);
@@ -322,19 +459,13 @@ void updateStatusLED() {
 
 void recordDataHistory() {
   if (historyCount < MAX_HISTORY) {
-    salHistory[historyCount]   = estimatedSalinity;
-    // tempHistory[historyCount]  = tempC;
-    // depthHistory[historyCount] = calculatedDepthCm;
+    salHistory[historyCount] = estimatedSalinity;
     historyCount++;
   } else {
     for (int i = 0; i < MAX_HISTORY - 1; i++) {
-      salHistory[i]   = salHistory[i + 1];
-      // tempHistory[i]  = tempHistory[i + 1];
-      // depthHistory[i] = depthHistory[i + 1];
+      salHistory[i] = salHistory[i + 1];
     }
-    salHistory[MAX_HISTORY - 1]   = estimatedSalinity;
-    // tempHistory[MAX_HISTORY - 1]  = tempC;
-    // depthHistory[MAX_HISTORY - 1] = calculatedDepthCm;
+    salHistory[MAX_HISTORY - 1] = estimatedSalinity;
   }
 }
 
@@ -363,8 +494,8 @@ void recordFieldSample() {
 
     Serial.print("SD Logged Sample #");
     Serial.print(sdSampleCount);
-    Serial.print(" | Synced: ");
-    Serial.println(timestampSet ? "YES" : "NO");
+    Serial.print(" | Interval: ");
+    Serial.println(formatIntervalLabel(logIntervalSec));
   } else {
     Serial.println("Error writing to data.csv on SD card!");
   }
@@ -388,6 +519,10 @@ void updateLCDScreen() {
   lcd.print(line2Formatted.substring(0, 16));
 }
 
+// =============================================================
+// 6. WEB SERVER & DASHBOARD ROUTES
+// =============================================================
+
 void handleWebDashboard() {
   WiFiClient client = server.available();
   if (!client) return;
@@ -406,16 +541,35 @@ void handleWebDashboard() {
       RTCTime newTime(epoch);
       RTC.setTime(newTime);
       timestampSet = true;
-      Serial.print("RTC Synced to Epoch: ");
-      Serial.println(epoch);
     }
 
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/plain");
-    client.println("Connection: close\r\n");
-    client.println("OK");
+    client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
   }
-  // 2. CSV Download Endpoint
+  // 2. API: Reset Restart Counter (/api/reset_restarts)
+  else if (request.indexOf("/api/reset_restarts") != -1) {
+    writeRestartCount(0);
+    client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
+  }
+  // 3. API: Delete All Logged Data (/api/reset_data)
+  else if (request.indexOf("/api/reset_data") != -1) {
+    resetAllLoggedData();
+    client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
+  }
+  // 4. API: Set Recording Frequency (/api/set_freq?sec=600)
+  else if (request.indexOf("/api/set_freq?sec=") != -1) {
+    int startIdx = request.indexOf("sec=") + 4;
+    int endIdx = request.indexOf(" ", startIdx);
+    String secStr = request.substring(startIdx, endIdx);
+    unsigned long newSec = strtoul(secStr.c_str(), NULL, 10);
+
+    if (newSec >= 2 && newSec <= 86400) {
+      saveConfigToSD(newSec);
+      client.println("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK");
+    } else {
+      client.println("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid interval");
+    }
+  }
+  // 5. CSV Download Endpoint (/csv)
   else if (request.indexOf("/csv") != -1) {
     client.println("HTTP/1.1 200 OK");
     client.println("Content-Type: text/csv");
@@ -434,7 +588,7 @@ void handleWebDashboard() {
       }
     }
   }
-  // 3. Lightweight JSON Data Endpoint (Salinity Only)
+  // 6. Lightweight JSON Data Endpoint (/data)
   else if (request.indexOf("/data") != -1) {
     client.println("HTTP/1.1 200 OK");
     client.println("Content-Type: application/json");
@@ -448,6 +602,9 @@ void handleWebDashboard() {
     client.print(",\"goldi\":"); client.print(isGoldilocks ? "true" : "false");
     client.print(",\"samples\":"); client.print(sdSampleCount);
     client.print(",\"synced\":"); client.print(timestampSet ? "true" : "false");
+    client.print(",\"restarts\":"); client.print(restartCount);
+    client.print(",\"freqSec\":"); client.print(logIntervalSec);
+    client.print(",\"freqLabel\":\""); client.print(formatIntervalLabel(logIntervalSec)); client.print("\"");
 
     client.print(",\"sal\":[");
     for (int i = 0; i < historyCount; i++) {
@@ -455,164 +612,294 @@ void handleWebDashboard() {
       if (i < historyCount - 1) client.print(",");
     }
     client.print("]}");
-  } 
-  // 4. Main Clean Dashboard Page
+  }
+  // 7. Settings Page (/settings)
+  else if (request.indexOf("GET /settings") != -1) {
+    sendSettingsPage(client);
+  }
+  // 8. Main Dashboard Page (/)
   else {
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/html; charset=utf-8");
-    client.println("Connection: close\r\n");
-
-    client.println("<!DOCTYPE html><html><head>");
-    client.println("<meta charset='UTF-8'>");
-    client.println("<meta name='viewport' content='width=device-width, initial-scale=1'>");
-    client.println("<style>");
-    client.println("body { font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif; text-align: center; background: #eef2f5; margin:0; padding:15px; }");
-    client.println(".card { background: white; padding: 22px; border-radius: 14px; max-width: 400px; margin: auto; box-shadow: 0 4px 15px rgba(0,0,0,0.08); }");
-    client.println(".badge { padding: 10px; border-radius: 8px; font-weight: bold; font-size: 16px; margin-bottom: 12px; transition: all 0.3s; }");
-    client.println(".sync-box { display: flex; align-items: center; justify-content: space-between; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 8px; padding: 6px 10px; margin-bottom: 15px; font-size: 12px; }");
-    client.println(".sync-btn { background: #007bff; color: white; border: none; padding: 4px 8px; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 11px; }");
-    client.println(".main-metric { margin: 15px 0 5px 0; }");
-    client.println(".sal-val { font-size: 42px; font-weight: 800; color: #0077b6; line-height: 1.1; }");
-    client.println(".target-sub { font-size: 13px; color: #6c757d; margin-top: 4px; }");
-    client.println("canvas { width: 100%; height: 180px; background: #fafafa; border: 1px solid #e0e0e0; border-radius: 8px; margin: 15px 0; }");
-    client.println(".meta-row { display: flex; justify-content: space-around; background: #f8f9fa; border-radius: 8px; padding: 10px; font-size: 13px; color: #495057; margin-bottom: 15px; }");
-    client.println(".btn { display: block; width: 100%; box-sizing: border-box; padding: 12px; background: #6c757d; color: white; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px; text-align: center; }");
-    client.println("</style></head><body>");
-
-    client.println("<div class='card'>");
-    client.println("<h2 style='margin:0 0 12px 0;'>Goldilocks Pod</h2>");
-
-    client.println("<div id='badge' class='badge'>Connecting...</div>");
-
-    // Clock Sync Bar
-    client.println("<div class='sync-box'>");
-    client.println("<span id='syncStatus' style='color: #6c757d;'>Connecting to RTC...</span>");
-    client.println("<button id='syncBtn' class='sync-btn' onclick='syncTime()' style='display: none;'>Retry Sync</button>");
-    client.println("</div>");
-
-    // Primary Focal Metric: Salinity
-    client.println("<div class='main-metric'>");
-    client.println("  <div class='target-sub'>ESTUARINE SALINITY</div>");
-    client.println("  <div id='salVal' class='sal-val'>-- ppt</div>");
-    client.println("  <div class='target-sub'>Target Range: 15.0 – 30.0 ppt</div>");
-    client.println("</div>");
-
-    // Single Full-Width Timeseries Chart
-    client.println("<canvas id='salChart'></canvas>");
-
-    // Secondary Readout Strip (Temp & Depth without distracting graphs)
-    client.println("<div class='meta-row'>");
-    client.println("  <div>Temp: <b id='tempVal'>--</b>&deg;C</div>");
-    client.println("  <div>|</div>");
-    client.println("  <div>Depth: <b id='depthVal'>--</b> cm</div>");
-    client.println("</div>");
-
-    // CSV Download
-    client.println("<a href='/csv' class='btn'>Download SD CSV (<span id='logCount'>0</span>)</a>");
-
-    client.println("</div>");
-
-    // JavaScript
-    client.println("<script>");
-    client.println("function syncTime() {");
-    client.println("  const statusEl = document.getElementById('syncStatus');");
-    client.println("  const btn = document.getElementById('syncBtn');");
-    client.println("  statusEl.innerText = 'Syncing...';");
-    client.println("  const epoch = Math.floor(Date.now() / 1000);");
-    client.println("  fetch('/settime?epoch=' + epoch)");
-    client.println("    .then(r => { if(r.ok) return r.text(); else throw new Error(); })");
-    client.println("    .then(() => {");
-    client.println("      statusEl.innerText = '\\u2713 Time Synced with Phone';");
-    client.println("      statusEl.style.color = '#28a745';");
-    client.println("      btn.style.display = 'none';");
-    client.println("    })");
-    client.println("    .catch(() => {");
-    client.println("      statusEl.innerText = '\\u26A0 Time Unsynced';");
-    client.println("      statusEl.style.color = '#dc3545';");
-    client.println("      btn.style.display = 'inline-block';");
-    client.println("    });");
-    client.println("}");
-    client.println("syncTime();");
-
-    // Chart Renderer for Salinity
-    client.println("function drawSalChart(data) {");
-    client.println("  const c = document.getElementById('salChart'); if(!c) return;");
-    client.println("  const ctx = c.getContext('2d');");
-    client.println("  c.width = c.clientWidth; c.height = c.clientHeight;");
-    client.println("  ctx.clearRect(0,0,c.width,c.height);");
-
-    client.println("  const minScale = 0, maxScale = 40;");
-    client.println("  const targetMin = 15.0, targetMax = 30.0;");
-    client.println("  let plotHeight = c.height - 20;");
-
-    // Draw Goldilocks Green Safe Zone
-    client.println("  let yMin = plotHeight - ((targetMin - minScale)/(maxScale - minScale) * (plotHeight - 10) + 5);");
-    client.println("  let yMax = plotHeight - ((targetMax - minScale)/(maxScale - minScale) * (plotHeight - 10) + 5);");
-    client.println("  ctx.fillStyle = 'rgba(40, 167, 69, 0.12)';");
-    client.println("  ctx.fillRect(0, Math.min(yMin, yMax), c.width, Math.abs(yMin - yMax));");
-
-    client.println("  if(data.length < 2) return;");
-
-    // Draw Line
-    client.println("  for(let i=0; i<data.length-1; i++) {");
-    client.println("    let x1 = (i / (150 - 1)) * c.width;");
-    client.println("    let norm1 = (data[i] - minScale) / (maxScale - minScale);");
-    client.println("    let y1 = plotHeight - (Math.max(0, Math.min(1, norm1)) * (plotHeight - 10) + 5);");
-    client.println("    let x2 = ((i+1) / (150 - 1)) * c.width;");
-    client.println("    let norm2 = (data[i+1] - minScale) / (maxScale - minScale);");
-    client.println("    let y2 = plotHeight - (Math.max(0, Math.min(1, norm2)) * (plotHeight - 10) + 5);");
-    client.println("    let isOut = (data[i] < targetMin || data[i] > targetMax || data[i+1] < targetMin || data[i+1] > targetMax);");
-    client.println("    ctx.strokeStyle = isOut ? '#dc3545' : '#0077b6';");
-    client.println("    ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();");
-    client.println("  }");
-
-    // Red warning dots for out-of-range samples
-    client.println("  for(let i=0; i<data.length; i++) {");
-    client.println("    if(data[i] < targetMin || data[i] > targetMax) {");
-    client.println("      let x = (i / (150 - 1)) * c.width;");
-    client.println("      let norm = (data[i] - minScale) / (maxScale - minScale);");
-    client.println("      let y = plotHeight - (Math.max(0, Math.min(1, norm)) * (plotHeight - 10) + 5);");
-    client.println("      ctx.fillStyle = '#dc3545'; ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();");
-    client.println("    }");
-    client.println("  }");
-
-    // X-Axis Timestamps
-    client.println("  ctx.fillStyle = '#888888'; ctx.font = '10px Arial';");
-    client.println("  let now = new Date();");
-    client.println("  [0, Math.floor((data.length - 1) / 2), data.length - 1].forEach((idx, tIdx) => {");
-    client.println("    let t = new Date(now.getTime() - (data.length - 1 - idx) * 2000);");
-    client.println("    let timeStr = t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });");
-    client.println("    let x = (idx / (150 - 1)) * c.width;");
-    client.println("    ctx.textAlign = (tIdx === 0) ? 'left' : (tIdx === 1 ? 'center' : 'right');");
-    client.println("    ctx.fillText(timeStr, x, c.height - 3);");
-    client.println("  });");
-    client.println("}");
-
-    // Data Poll Loop
-    client.println("function updateDashboard() {");
-    client.println("  fetch('/data').then(r => r.json()).then(d => {");
-    client.println("    const b = document.getElementById('badge');");
-    client.println("    b.innerText = d.status;");
-    client.println("    b.style.background = d.goldi ? '#28a745' : (d.salOK ? '#ffc107' : '#dc3545');");
-    client.println("    b.style.color = '#ffffff';");
-
-    client.println("    const sEl = document.getElementById('salVal');");
-    client.println("    sEl.innerText = d.salVal.toFixed(1) + ' ppt';");
-    client.println("    sEl.style.color = d.salOK ? '#0077b6' : '#dc3545';");
-
-    client.println("    document.getElementById('tempVal').innerText = d.tempVal.toFixed(1);");
-    client.println("    document.getElementById('depthVal').innerText = d.depthVal.toFixed(1);");
-    client.println("    document.getElementById('logCount').innerText = d.samples;");
-
-    client.println("    drawSalChart(d.sal);");
-    client.println("  }).catch(e => console.log(e));");
-    client.println("}");
-
-    client.println("updateDashboard(); setInterval(updateDashboard, 2000);");
-    client.println("</script></body></html>");
+    sendMainPage(client);
   }
 
   delay(1);
   client.stop();
 }
 
+void sendMainPage(WiFiClient& client) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/html; charset=utf-8");
+  client.println("Connection: close\r\n");
+
+  client.println("<!DOCTYPE html><html><head>");
+  client.println("<meta charset='UTF-8'>");
+  client.println("<meta name='viewport' content='width=device-width, initial-scale=1'>");
+  client.println("<style>");
+  client.println("body { font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif; text-align: center; background: #eef2f5; margin:0; padding:15px; }");
+  client.println(".card { background: white; padding: 22px; border-radius: 14px; max-width: 400px; margin: auto; box-shadow: 0 4px 15px rgba(0,0,0,0.08); }");
+  client.println(".top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }");
+  client.println(".settings-link { background: #e9ecef; color: #343a40; text-decoration: none; padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 600; }");
+  client.println(".badge { padding: 10px; border-radius: 8px; font-weight: bold; font-size: 16px; margin-bottom: 12px; transition: all 0.3s; }");
+  client.println(".sync-box { display: flex; align-items: center; justify-content: space-between; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 8px; padding: 6px 10px; margin-bottom: 15px; font-size: 12px; }");
+  client.println(".sync-btn { background: #007bff; color: white; border: none; padding: 4px 8px; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 11px; }");
+  client.println(".main-metric { margin: 15px 0 5px 0; }");
+  client.println(".sal-val { font-size: 42px; font-weight: 800; color: #0077b6; line-height: 1.1; }");
+  client.println(".target-sub { font-size: 13px; color: #6c757d; margin-top: 4px; }");
+  client.println("canvas { width: 100%; height: 180px; background: #fafafa; border: 1px solid #e0e0e0; border-radius: 8px; margin: 15px 0; }");
+  client.println(".meta-row { display: flex; justify-content: space-around; background: #f8f9fa; border-radius: 8px; padding: 10px; font-size: 13px; color: #495057; margin-bottom: 10px; }");
+  client.println(".freq-pill { font-size: 12px; color: #495057; background: #e7f5ff; border: 1px solid #d0ebff; border-radius: 6px; padding: 6px 10px; margin-bottom: 14px; }");
+  client.println(".btn { display: block; width: 100%; box-sizing: border-box; padding: 12px; background: #6c757d; color: white; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px; text-align: center; }");
+  client.println("</style></head><body>");
+
+  client.println("<div class='card'>");
+  client.println("<div class='top-bar'>");
+  client.println("  <h2 style='margin:0; font-size:20px;'>Goldilocks Pod</h2>");
+  client.println("  <a href='/settings' class='settings-link'>&#9881; Settings</a>");
+  client.println("</div>");
+
+  client.println("<div id='badge' class='badge'>Connecting...</div>");
+
+  // Clock Sync Bar
+  client.println("<div class='sync-box'>");
+  client.println("<span id='syncStatus' style='color: #6c757d;'>Connecting to RTC...</span>");
+  client.println("<button id='syncBtn' class='sync-btn' onclick='syncTime()' style='display: none;'>Retry Sync</button>");
+  client.println("</div>");
+
+  // Primary Focal Metric: Salinity
+  client.println("<div class='main-metric'>");
+  client.println("  <div class='target-sub'>ESTUARINE SALINITY</div>");
+  client.println("  <div id='salVal' class='sal-val'>-- ppt</div>");
+  client.println("  <div class='target-sub'>Target Range: 15.0 – 30.0 ppt</div>");
+  client.println("</div>");
+
+  // Single Full-Width Timeseries Chart
+  client.println("<canvas id='salChart'></canvas>");
+
+  // Secondary Readout Strip
+  client.println("<div class='meta-row'>");
+  client.println("  <div>Temp: <b id='tempVal'>--</b>&deg;C</div>");
+  client.println("  <div>|</div>");
+  client.println("  <div>Depth: <b id='depthVal'>--</b> cm</div>");
+  client.println("</div>");
+
+  // Recording Frequency Banner
+  client.print("<div class='freq-pill'>SD Recording Frequency: Every <b id='freqLabel'>");
+  client.print(formatIntervalLabel(logIntervalSec));
+  client.println("</b></div>");
+
+  // CSV Download
+  client.println("<a href='/csv' class='btn'>Download SD CSV (<span id='logCount'>0</span>)</a>");
+
+  client.println("</div>");
+
+  // JavaScript
+  client.println("<script>");
+  client.println("function syncTime() {");
+  client.println("  const statusEl = document.getElementById('syncStatus');");
+  client.println("  const btn = document.getElementById('syncBtn');");
+  client.println("  statusEl.innerText = 'Syncing...';");
+  client.println("  const epoch = Math.floor(Date.now() / 1000);");
+  client.println("  fetch('/settime?epoch=' + epoch)");
+  client.println("    .then(r => { if(r.ok) return r.text(); else throw new Error(); })");
+  client.println("    .then(() => {");
+  client.println("      statusEl.innerText = '\\u2713 Time Synced with Phone';");
+  client.println("      statusEl.style.color = '#28a745';");
+  client.println("      btn.style.display = 'none';");
+  client.println("    })");
+  client.println("    .catch(() => {");
+  client.println("      statusEl.innerText = '\\u26A0 Time Unsynced';");
+  client.println("      statusEl.style.color = '#dc3545';");
+  client.println("      btn.style.display = 'inline-block';");
+  client.println("    });");
+  client.println("}");
+  client.println("syncTime();");
+
+  client.println("function drawSalChart(data) {");
+  client.println("  const c = document.getElementById('salChart'); if(!c) return;");
+  client.println("  const ctx = c.getContext('2d');");
+  client.println("  c.width = c.clientWidth; c.height = c.clientHeight;");
+  client.println("  ctx.clearRect(0,0,c.width,c.height);");
+
+  client.println("  const minScale = 0, maxScale = 40;");
+  client.println("  const targetMin = 15.0, targetMax = 30.0;");
+  client.println("  let plotHeight = c.height - 20;");
+
+  client.println("  let yMin = plotHeight - ((targetMin - minScale)/(maxScale - minScale) * (plotHeight - 10) + 5);");
+  client.println("  let yMax = plotHeight - ((targetMax - minScale)/(maxScale - minScale) * (plotHeight - 10) + 5);");
+  client.println("  ctx.fillStyle = 'rgba(40, 167, 69, 0.12)';");
+  client.println("  ctx.fillRect(0, Math.min(yMin, yMax), c.width, Math.abs(yMin - yMax));");
+
+  client.println("  if(data.length < 2) return;");
+
+  client.println("  for(let i=0; i<data.length-1; i++) {");
+  client.println("    let x1 = (i / (150 - 1)) * c.width;");
+  client.println("    let norm1 = (data[i] - minScale) / (maxScale - minScale);");
+  client.println("    let y1 = plotHeight - (Math.max(0, Math.min(1, norm1)) * (plotHeight - 10) + 5);");
+  client.println("    let x2 = ((i+1) / (150 - 1)) * c.width;");
+  client.println("    let norm2 = (data[i+1] - minScale) / (maxScale - minScale);");
+  client.println("    let y2 = plotHeight - (Math.max(0, Math.min(1, norm2)) * (plotHeight - 10) + 5);");
+  client.println("    let isOut = (data[i] < targetMin || data[i] > targetMax || data[i+1] < targetMin || data[i+1] > targetMax);");
+  client.println("    ctx.strokeStyle = isOut ? '#dc3545' : '#0077b6';");
+  client.println("    ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();");
+  client.println("  }");
+
+  client.println("  for(let i=0; i<data.length; i++) {");
+  client.println("    if(data[i] < targetMin || data[i] > targetMax) {");
+  client.println("      let x = (i / (150 - 1)) * c.width;");
+  client.println("      let norm = (data[i] - minScale) / (maxScale - minScale);");
+  client.println("      let y = plotHeight - (Math.max(0, Math.min(1, norm)) * (plotHeight - 10) + 5);");
+  client.println("      ctx.fillStyle = '#dc3545'; ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();");
+  client.println("    }");
+  client.println("  }");
+
+  client.println("  ctx.fillStyle = '#888888'; ctx.font = '10px Arial';");
+  client.println("  let now = new Date();");
+  client.println("  [0, Math.floor((data.length - 1) / 2), data.length - 1].forEach((idx, tIdx) => {");
+  client.println("    let t = new Date(now.getTime() - (data.length - 1 - idx) * 2000);");
+  client.println("    let timeStr = t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });");
+  client.println("    let x = (idx / (150 - 1)) * c.width;");
+  client.println("    ctx.textAlign = (tIdx === 0) ? 'left' : (tIdx === 1 ? 'center' : 'right');");
+  client.println("    ctx.fillText(timeStr, x, c.height - 3);");
+  client.println("  });");
+  client.println("}");
+
+  client.println("function updateDashboard() {");
+  client.println("  fetch('/data').then(r => r.json()).then(d => {");
+  client.println("    const b = document.getElementById('badge');");
+  client.println("    b.innerText = d.status;");
+  client.println("    b.style.background = d.goldi ? '#28a745' : (d.salOK ? '#ffc107' : '#dc3545');");
+  client.println("    b.style.color = '#ffffff';");
+
+  client.println("    const sEl = document.getElementById('salVal');");
+  client.println("    sEl.innerText = d.salVal.toFixed(1) + ' ppt';");
+  client.println("    sEl.style.color = d.salOK ? '#0077b6' : '#dc3545';");
+
+  client.println("    document.getElementById('tempVal').innerText = d.tempVal.toFixed(1);");
+  client.println("    document.getElementById('depthVal').innerText = d.depthVal.toFixed(1);");
+  client.println("    document.getElementById('logCount').innerText = d.samples;");
+  client.println("    document.getElementById('freqLabel').innerText = d.freqLabel;");
+
+  client.println("    drawSalChart(d.sal);");
+  client.println("  }).catch(e => console.log(e));");
+  client.println("}");
+
+  client.println("updateDashboard(); setInterval(updateDashboard, 2000);");
+  client.println("</script></body></html>");
+}
+
+void sendSettingsPage(WiFiClient& client) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/html; charset=utf-8");
+  client.println("Connection: close\r\n");
+
+  client.println("<!DOCTYPE html><html><head>");
+  client.println("<meta charset='UTF-8'>");
+  client.println("<meta name='viewport' content='width=device-width, initial-scale=1'>");
+  client.println("<style>");
+  client.println("body { font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif; background: #eef2f5; margin:0; padding:15px; color:#212529; }");
+  client.println(".card { background: white; padding: 22px; border-radius: 14px; max-width: 400px; margin: auto; box-shadow: 0 4px 15px rgba(0,0,0,0.08); }");
+  client.println(".top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }");
+  client.println(".back-link { background: #e9ecef; color: #343a40; text-decoration: none; padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 600; }");
+  client.println(".section { border: 1px solid #e9ecef; border-radius: 10px; padding: 14px; margin-bottom: 16px; background: #f8f9fa; }");
+  client.println(".section h3 { margin: 0 0 6px 0; font-size: 15px; }");
+  client.println(".desc { font-size: 12px; color: #6c757d; margin-bottom: 12px; line-height: 1.4; }");
+  client.println(".stat-big { font-size: 28px; font-weight: 800; color: #0077b6; margin: 6px 0 12px 0; }");
+  client.println("select, button { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; font-size: 14px; font-weight: 600; }");
+  client.println("select { border: 1px solid #ced4da; background: white; margin-bottom: 10px; }");
+  client.println(".btn-primary { background: #0077b6; color: white; border: none; cursor: pointer; }");
+  client.println(".btn-warn { background: #ffc107; color: #212529; border: none; cursor: pointer; }");
+  client.println(".btn-danger { background: #dc3545; color: white; border: none; cursor: pointer; }");
+  client.println(".confirm-box { display: none; margin-top: 10px; padding: 10px; background: #fff3cd; border: 1px solid #ffeeba; border-radius: 8px; font-size: 13px; }");
+  client.println(".confirm-row { display: flex; gap: 8px; margin-top: 8px; }");
+  client.println(".btn-yes { background: #dc3545; color: white; border: none; padding: 8px; flex: 1; border-radius: 6px; cursor: pointer; }");
+  client.println(".btn-no { background: #6c757d; color: white; border: none; padding: 8px; flex: 1; border-radius: 6px; cursor: pointer; }");
+  client.println(".toast { font-size: 13px; font-weight: bold; color: #28a745; margin-top: 8px; min-height: 18px; text-align: center; }");
+  client.println("</style></head><body>");
+
+  client.println("<div class='card'>");
+  client.println("<div class='top-bar'>");
+  client.println("  <h2 style='margin:0; font-size:20px;'>Pod Settings</h2>");
+  client.println("  <a href='/' class='back-link'>&larr; Dashboard</a>");
+  client.println("</div>");
+
+  // 1. Recording Frequency Control
+  client.println("<div class='section'>");
+  client.println("  <h3>1. SD Recording Frequency</h3>");
+  client.println("  <div class='desc'>Controls how often samples are written to <b>data.csv</b> on the SD card (saved across restarts).</div>");
+  client.println("  <select id='freqSelect'>");
+  client.print("    <option value='2'");   if (logIntervalSec == 2)   client.print(" selected"); client.println(">Every 2 seconds (Testing)</option>");
+  client.print("    <option value='30'");  if (logIntervalSec == 30)  client.print(" selected"); client.println(">Every 30 seconds</option>");
+  client.print("    <option value='60'");  if (logIntervalSec == 60)  client.print(" selected"); client.println(">Every 1 minute</option>");
+  client.print("    <option value='300'"); if (logIntervalSec == 300) client.print(" selected"); client.println(">Every 5 minutes</option>");
+  client.print("    <option value='600'"); if (logIntervalSec == 600) client.print(" selected"); client.println(">Every 10 minutes (2-Week Field Deployment)</option>");
+  client.println("  </select>");
+  client.println("  <button class='btn-primary' onclick='saveFreq()'>Save Recording Interval</button>");
+  client.println("  <div id='freqMsg' class='toast'></div>");
+  client.println("</div>");
+
+  // 2. Restart / Power-Loss Counter
+  client.println("<div class='section'>");
+  client.println("  <h3>2. System Restart Counter</h3>");
+  client.println("  <div class='desc'>Tracks unexpected reboots or battery brownouts during deployment (ideal = 0).</div>");
+  client.print("  <div class='stat-big'><span id='restartVal'>"); client.print(restartCount); client.println("</span> restarts</div>");
+  client.println("  <button class='btn-warn' onclick=\"showConfirm('confirmRestart')\">Reset Restart Count</button>");
+  client.println("  <div id='confirmRestart' class='confirm-box'>");
+  client.println("    Are you sure you want to reset the restart counter to 0?");
+  client.println("    <div class='confirm-row'>");
+  client.println("      <button class='btn-yes' onclick='doResetRestarts()'>Yes, Reset</button>");
+  client.println("      <button class='btn-no' onclick=\"hideConfirm('confirmRestart')\">No</button>");
+  client.println("    </div>");
+  client.println("  </div>");
+  client.println("  <div id='restartMsg' class='toast'></div>");
+  client.println("</div>");
+
+  // 3. Delete All Logged Data
+  client.println("<div class='section'>");
+  client.println("  <h3>3. Clear Recorded Data</h3>");
+  client.print("  <div class='desc'>Deletes all <b id='sampleCountText'>"); client.print(sdSampleCount); client.println("</b> logged rows in <b>data.csv</b> to start fresh after testing.</div>");
+  client.println("  <button class='btn-danger' onclick=\"showConfirm('confirmData')\">Delete All Existing Data</button>");
+  client.println("  <div id='confirmData' class='confirm-box'>");
+  client.println("    Permanently delete all CSV data on the SD card?");
+  client.println("    <div class='confirm-row'>");
+  client.println("      <button class='btn-yes' onclick='doResetData()'>Yes, Delete All</button>");
+  client.println("      <button class='btn-no' onclick=\"hideConfirm('confirmData')\">No</button>");
+  client.println("    </div>");
+  client.println("  </div>");
+  client.println("  <div id='dataMsg' class='toast'></div>");
+  client.println("</div>");
+
+  client.println("</div>");
+
+  // Settings JavaScript
+  client.println("<script>");
+  client.println("function showConfirm(id) { document.getElementById(id).style.display = 'block'; }");
+  client.println("function hideConfirm(id) { document.getElementById(id).style.display = 'none'; }");
+
+  client.println("function saveFreq() {");
+  client.println("  const sec = document.getElementById('freqSelect').value;");
+  client.println("  fetch('/api/set_freq?sec=' + sec).then(r => {");
+  client.println("    if(r.ok) document.getElementById('freqMsg').innerText = '\\u2713 Interval saved to SD card!';");
+  client.println("  });");
+  client.println("}");
+
+  client.println("function doResetRestarts() {");
+  client.println("  fetch('/api/reset_restarts').then(r => {");
+  client.println("    if(r.ok) {");
+  client.println("      document.getElementById('restartVal').innerText = '0';");
+  client.println("      hideConfirm('confirmRestart');");
+  client.println("      document.getElementById('restartMsg').innerText = '\\u2713 Restart counter reset to 0.';");
+  client.println("    }");
+  client.println("  });");
+  client.println("}");
+
+  client.println("function doResetData() {");
+  client.println("  fetch('/api/reset_data').then(r => {");
+  client.println("    if(r.ok) {");
+  client.println("      document.getElementById('sampleCountText').innerText = '0';");
+  client.println("      hideConfirm('confirmData');");
+  client.println("      document.getElementById('dataMsg').innerText = '\\u2713 All logged data deleted.';");
+  client.println("    }");
+  client.println("  });");
+  client.println("}");
+  client.println("</script></body></html>");
+}
